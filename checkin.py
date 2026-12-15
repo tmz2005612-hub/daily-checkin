@@ -183,36 +183,45 @@ def judge(status: int, text: str):
     return FAIL, "HTTP %s" % status
 
 
+def env(name: str, default: str = "") -> str:
+    """读环境变量。空字符串按「没设置」处理——GitHub 里没配的 vars 会传成空串，
+    如果直接 getenv 拿到空串，会把默认地址覆盖成空，最后拼出个相对路径去请求。"""
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip()
+
+
 def build_services():
     services = []
 
-    doubao_cookie = os.getenv("DOUBAO_COOKIE", "").strip()
+    doubao_cookie = env("DOUBAO_COOKIE")
     if doubao_cookie:
         services.append(
             Service(
                 key="doubao",
                 name="豆包",
-                url=os.getenv("DOUBAO_CHECKIN_URL", DEFAULT_DOUBAO_URL).strip(),
-                method=os.getenv("DOUBAO_CHECKIN_METHOD", "POST").strip(),
+                url=env("DOUBAO_CHECKIN_URL", DEFAULT_DOUBAO_URL),
+                method=env("DOUBAO_CHECKIN_METHOD", "POST"),
                 cookie=doubao_cookie,
-                body=os.getenv("DOUBAO_CHECKIN_BODY", "").strip(),
-                referer=os.getenv("DOUBAO_REFERER", "https://www.doubao.com/").strip(),
+                body=env("DOUBAO_CHECKIN_BODY"),
+                referer=env("DOUBAO_REFERER", "https://www.doubao.com/"),
                 extra_headers=load_headers("DOUBAO_EXTRA_HEADERS"),
             )
         )
 
-    buddy_cookie = os.getenv("WORKBUDDY_COOKIE", "").strip()
+    buddy_cookie = env("WORKBUDDY_COOKIE")
     if buddy_cookie:
-        base = os.getenv("WORKBUDDY_BASE", DEFAULT_BUDDY_BASE).strip().rstrip("/")
+        base = env("WORKBUDDY_BASE", DEFAULT_BUDDY_BASE).rstrip("/")
         services.append(
             Service(
                 key="workbuddy",
                 name="WorkBuddy",
-                url=os.getenv("WORKBUDDY_CHECKIN_URL", base + "/v2/billing/meter/daily-checkin").strip(),
-                method=os.getenv("WORKBUDDY_CHECKIN_METHOD", "POST").strip(),
+                url=env("WORKBUDDY_CHECKIN_URL", base + "/v2/billing/meter/daily-checkin"),
+                method=env("WORKBUDDY_CHECKIN_METHOD", "POST"),
                 cookie=buddy_cookie,
-                body=os.getenv("WORKBUDDY_CHECKIN_BODY", "").strip(),
-                referer=os.getenv("WORKBUDDY_REFERER", base + "/").strip(),
+                body=env("WORKBUDDY_CHECKIN_BODY"),
+                referer=env("WORKBUDDY_REFERER", base + "/"),
                 extra_headers=load_headers("WORKBUDDY_EXTRA_HEADERS"),
             )
         )
