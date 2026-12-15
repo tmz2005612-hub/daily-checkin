@@ -32,10 +32,14 @@ from datetime import datetime, timedelta, timezone
 VERSION = "1.0.0"
 BEIJING = timezone(timedelta(hours=8))
 
+# 注意：WorkBuddy 的登录态会和浏览器的 User-Agent 绑定，
+# 换了 UA 就会被判成 invalid_token。抓 Cookie 时用的哪个浏览器，
+# 就把那个浏览器的 UA 填到 WORKBUDDY_UA（可选），不填用下面这个默认值。
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
 )
+DEFAULT_UA = UA
 
 DEFAULT_DOUBAO_URL = "https://www.doubao.com/alice/ug/campaign/landing/checkin"
 DEFAULT_BUDDY_BASE = "https://www.workbuddy.cn"
@@ -79,11 +83,12 @@ class Service:
     method: str = "POST"
     body: str = ""
     referer: str = ""
+    ua: str = ""
     extra_headers: dict = field(default_factory=dict)
 
     def headers(self) -> dict:
         h = {
-            "User-Agent": UA,
+            "User-Agent": self.ua or DEFAULT_UA,
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             "Cookie": self.cookie,
@@ -206,6 +211,7 @@ def build_services():
                 cookie=doubao_cookie,
                 body=env("DOUBAO_CHECKIN_BODY"),
                 referer=env("DOUBAO_REFERER", "https://www.doubao.com/"),
+                ua=env("DOUBAO_UA"),
                 extra_headers=load_headers("DOUBAO_EXTRA_HEADERS"),
             )
         )
@@ -222,6 +228,7 @@ def build_services():
                 cookie=buddy_cookie,
                 body=env("WORKBUDDY_CHECKIN_BODY"),
                 referer=env("WORKBUDDY_REFERER", base + "/"),
+                ua=env("WORKBUDDY_UA"),
                 extra_headers=load_headers("WORKBUDDY_EXTRA_HEADERS"),
             )
         )
