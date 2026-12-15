@@ -1,0 +1,46 @@
+name: 每日签到
+
+on:
+  schedule:
+    # 北京时间 00:05（UTC 前一天 16:05）
+    - cron: "5 16 * * *"
+    # 北京时间 00:35 兜底，防止 GitHub 定时任务丢跑
+    - cron: "35 16 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "只打印请求，不真的签到"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  checkin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 取出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 执行签到
+        env:
+          DOUBAO_COOKIE: ${{ secrets.DOUBAO_COOKIE }}
+          DOUBAO_CHECKIN_URL: ${{ vars.DOUBAO_CHECKIN_URL }}
+          DOUBAO_CHECKIN_BODY: ${{ vars.DOUBAO_CHECKIN_BODY }}
+          DOUBAO_EXTRA_HEADERS: ${{ vars.DOUBAO_EXTRA_HEADERS }}
+          WORKBUDDY_COOKIE: ${{ secrets.WORKBUDDY_COOKIE }}
+          WORKBUDDY_BASE: ${{ vars.WORKBUDDY_BASE }}
+          WORKBUDDY_CHECKIN_BODY: ${{ vars.WORKBUDDY_CHECKIN_BODY }}
+          WORKBUDDY_EXTRA_HEADERS: ${{ vars.WORKBUDDY_EXTRA_HEADERS }}
+          NOTIFY_WEBHOOK: ${{ secrets.NOTIFY_WEBHOOK }}
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+          BARK_URL: ${{ secrets.BARK_URL }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: python checkin.py
