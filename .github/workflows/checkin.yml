@@ -32,11 +32,13 @@ jobs:
 
       - name: 执行签到
         env:
-          DOUBAO_COOKIE: ${{ secrets.DOUBAO_COOKIE }}
+          # 暂时只保留 WorkBuddy 国际版签到；国内版 WorkBuddy 与豆包的 Cookie 先不传，Secrets 保持不动
+          # 以后要恢复国内版，把下面两行前面的 "# " 去掉即可
+          # DOUBAO_COOKIE: ${{ secrets.DOUBAO_COOKIE }}
+          # WORKBUDDY_COOKIE: ${{ secrets.WORKBUDDY_COOKIE }}
           DOUBAO_CHECKIN_URL: ${{ vars.DOUBAO_CHECKIN_URL }}
           DOUBAO_CHECKIN_BODY: ${{ vars.DOUBAO_CHECKIN_BODY }}
           DOUBAO_EXTRA_HEADERS: ${{ vars.DOUBAO_EXTRA_HEADERS }}
-          WORKBUDDY_COOKIE: ${{ secrets.WORKBUDDY_COOKIE }}
           WORKBUDDY_BASE: ${{ vars.WORKBUDDY_BASE }}
           WORKBUDDY_CHECKIN_BODY: ${{ vars.WORKBUDDY_CHECKIN_BODY }}
           WORKBUDDY_EXTRA_HEADERS: ${{ vars.WORKBUDDY_EXTRA_HEADERS }}
