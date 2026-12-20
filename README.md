@@ -49,7 +49,9 @@ python tools\curl2env.py curl.txt
 | Name | 值 |
 | --- | --- |
 | `DOUBAO_COOKIE` | 豆包的完整 Cookie 串 |
-| `WORKBUDDY_COOKIE` | WorkBuddy 的完整 Cookie 串 |
+| `WORKBUDDY_COOKIE` | WorkBuddy 国内版（workbuddy.cn）的完整 Cookie 串 |
+| `WORKBUDDY_AI_TOKEN` | WorkBuddy 国际版（workbuddy.ai）的 Bearer Token（JWT 字符串） |
+| `WORKBUDDY_AI_UID` | WorkBuddy 国际版的账号 UID（`18ad9a0e-…` 那串） |
 | `BARK_URL` / `SERVERCHAN_KEY` / `NOTIFY_WEBHOOK` | 可选，失败告警用，不填就静默 |
 
 **Variables 页签**（点 **New repository variable**，这些不是敏感值）：
@@ -92,6 +94,9 @@ PowerShell 里用 `$env:DOUBAO_COOKIE="..."`。
 
 **Cookie 多久过期？**
 不固定，通常几周到几个月。过期后日志会写 `登录已失效，需要重抓 Cookie`，按教程重抓一次、更新 Secret 就行。所以建议配一个通知渠道，别等断签了才发现。
+
+**WorkBuddy 国际版的 `WORKBUDDY_AI_TOKEN` 怎么来、多久过期？**
+国际版和国内版是两套账号，不能用同一个 Cookie。它的 Token 是登录国际版客户端后的 Bearer Token，有效期约 1 年（到期时间看 JWT 里的 `exp`）。失效后日志会显示「登录已失效，需要重抓 Cookie」，重新登录国际版客户端后更新 `WORKBUDDY_AI_TOKEN` 即可。
 
 **会不会重复领？**
 不会。两个接口都是幂等的，当天再调只会回「今天已签到」，脚本按成功处理、退出码 0。
