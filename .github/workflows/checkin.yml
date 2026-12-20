@@ -2,25 +2,34 @@ name: 每日签到
 
 on:
   schedule:
-    # GitHub 的定时任务在高负载时会被丢掉或延迟几个小时，
-    # 只排两次是不可靠的（实测 12-16 凌晨两次全被丢了）。
-    # 现在改成北京时间每 2 小时一次（UTC 偶数小时的 :07），一天 12 次兜底；
-    # 签到接口是幂等的，当天第一次成功之后，后面每一次只会返回「今天已签到」，按成功处理。
-    - cron: "7 */2 * * *"
+    # 关键改动：v1 是 "7 */2 * * *" → 一天 12 次，这是最容易被识别的行为特征。
+    # 现在只排 2 次兜底，且都落在人正常活动时段：
+    #   00:07 UTC = 北京 08:07      04:07 UTC = 北京 12:07
+    # 真正的随机化交给 START_JITTER_MAX（默认最多再随机推迟 10 分钟）。
+    - cron: "7 0 * * *"
+    - cron: "7 4 * * *"
   workflow_dispatch:
     inputs:
       dry_run:
         description: "只打印请求，不真的签到"
         type: boolean
         default: false
+      jitter_seconds:
+        description: "启动随机等待上限（秒）。手工测试填 0 立即执行；留空=600"
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
+concurrency:
+  group: daily-checkin
+  cancel-in-progress: false
+
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: 取出仓库代码
         uses: actions/checkout@v4
@@ -30,18 +39,26 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: 装指纹库（可选，失败自动退回标准库）
+        run: pip install --quiet "curl_cffi>=0.7" || echo "curl_cffi 装不上，用标准库兜底"
+
       - name: 执行签到
         env:
-          # 暂时只保留 WorkBuddy 国际版签到；国内版 WorkBuddy 与豆包的 Cookie 先不传，Secrets 保持不动
-          # 以后要恢复国内版，把下面两行前面的 "# " 去掉即可
-          # DOUBAO_COOKIE: ${{ secrets.DOUBAO_COOKIE }}
-          # WORKBUDDY_COOKIE: ${{ secrets.WORKBUDDY_COOKIE }}
+          # ---- 只跑哪几个服务：doubao / workbuddy / workbuddy_ai ----
+          # 留空 = 全跑。只想跑国际版就填 workbuddy_ai（不用去删 Secret）
+          ENABLED_SERVICES: ${{ vars.ENABLED_SERVICES }}
+          DOUBAO_COOKIE: ${{ secrets.DOUBAO_COOKIE }}
           DOUBAO_CHECKIN_URL: ${{ vars.DOUBAO_CHECKIN_URL }}
           DOUBAO_CHECKIN_BODY: ${{ vars.DOUBAO_CHECKIN_BODY }}
           DOUBAO_EXTRA_HEADERS: ${{ vars.DOUBAO_EXTRA_HEADERS }}
+          DOUBAO_UA: ${{ vars.DOUBAO_UA }}
+          DOUBAO_REFERER: ${{ vars.DOUBAO_REFERER }}
+          WORKBUDDY_COOKIE: ${{ secrets.WORKBUDDY_COOKIE }}
           WORKBUDDY_BASE: ${{ vars.WORKBUDDY_BASE }}
           WORKBUDDY_CHECKIN_BODY: ${{ vars.WORKBUDDY_CHECKIN_BODY }}
           WORKBUDDY_EXTRA_HEADERS: ${{ vars.WORKBUDDY_EXTRA_HEADERS }}
+          WORKBUDDY_UA: ${{ vars.WORKBUDDY_UA }}
+          WORKBUDDY_REFERER: ${{ vars.WORKBUDDY_REFERER }}
           WORKBUDDY_AI_TOKEN: ${{ secrets.WORKBUDDY_AI_TOKEN }}
           WORKBUDDY_AI_UID: ${{ secrets.WORKBUDDY_AI_UID }}
           WORKBUDDY_AI_BASE: ${{ vars.WORKBUDDY_AI_BASE }}
@@ -51,5 +68,10 @@ jobs:
           NOTIFY_WEBHOOK: ${{ secrets.NOTIFY_WEBHOOK }}
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
           BARK_URL: ${{ secrets.BARK_URL }}
+          # ---- 节奏控制 ----
+          START_JITTER_MAX: ${{ inputs.jitter_seconds || '600' }}
+          CHECKIN_RETRY: "0"        # 失败不重试
+          # IMPERSONATE: "chrome"   # 想更贴近抓 Token 的客户端可改 chrome124 / edge101
+          # LENIENT_2XX: "1"        # 只在确认站点对未知 2xx 就是成功时才开
           DRY_RUN: ${{ inputs.dry_run }}
         run: python checkin.py
