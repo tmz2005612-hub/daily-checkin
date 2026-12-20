@@ -539,7 +539,7 @@ def run_service(svc: Service, dry_run: bool, timeout: int, retry: int):
     preheat(svc, timeout)
 
     status, text = 0, ""
-    for attempt in range(1, max(0, retry) + 1):
+    for attempt in range(1, max(1, retry) + 1):
         jitter(0.5, 2.0) if attempt > 1 else None
         status, text = http(svc.method, svc.url, svc.headers(), svc.body, timeout)
         state, detail = judge(status, text)
