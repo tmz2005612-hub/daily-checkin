@@ -29,7 +29,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 BEIJING = timezone(timedelta(hours=8))
 
 # 注意：WorkBuddy 的登录态会和浏览器的 User-Agent 绑定，
@@ -43,6 +43,9 @@ DEFAULT_UA = UA
 
 DEFAULT_DOUBAO_URL = "https://www.doubao.com/alice/ug/campaign/landing/checkin"
 DEFAULT_BUDDY_BASE = "https://www.workbuddy.cn"
+DEFAULT_BUDDY_AI_BASE = "https://www.workbuddy.ai"
+# 国际版客户端自带的 UA（国际版签到接口认这个）
+DEFAULT_BUDDY_AI_UA = "WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5"
 
 OK = "ok"
 ALREADY = "already"
@@ -54,7 +57,7 @@ FAIL = "fail"
 LABEL = {
     OK: "签到成功",
     ALREADY: "今天已签到",
-    AUTH: "登录已失效，需要重抓 Cookie",
+    AUTH: "登录已失效，需要更新凭据（Cookie / Token）",
     RISK: "疑似触发风控",
     NO_TASK: "这个账号没有该签到活动",
     FAIL: "签到失败",
@@ -64,6 +67,7 @@ LABEL = {
 # 接口返回里代表「今天已经签过」的 code
 ALREADY_CODES = {10001, 1001}
 SUCCESS_CODES = {0, 200}
+AUTH_CODES = {401, 403}
 # 710010702 = 豆包工作版/企业号没有签到活动；1002/1003 = WorkBuddy 账号不能参与 / 活动结束
 NO_TASK_CODES = {710010702, 1002, 1003}
 
@@ -91,8 +95,9 @@ class Service:
             "User-Agent": self.ua or DEFAULT_UA,
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Cookie": self.cookie,
         }
+        if self.cookie:
+            h["Cookie"] = self.cookie
         if self.referer:
             h["Referer"] = self.referer
         if self.body:
@@ -161,6 +166,11 @@ def judge(status: int, text: str):
                 return OK, "code=%s" % code
             if code in NO_TASK_CODES:
                 return NO_TASK, "code=%s" % code
+            if code in AUTH_CODES:
+                return AUTH, "code=%s" % code
+            # HTTP 401/403 统一按掉登录处理（国际版 token 失效）
+            if status in (401, 403):
+                return AUTH, "HTTP %s" % status
             # 明确的非 0 业务码就是失败，别被 HTTP 200 骗过去
             return FAIL, "code=%s（%s）" % (code, str(obj.get("msg") or obj.get("message") or "")[:40])
 
@@ -233,6 +243,32 @@ def build_services():
             )
         )
 
+    # WorkBuddy 国际版（www.workbuddy.ai）：Bearer Token + X-User-Id，不走 Cookie
+    ai_token = env("WORKBUDDY_AI_TOKEN")
+    ai_uid = env("WORKBUDDY_AI_UID")
+    if ai_token and ai_uid:
+        base = env("WORKBUDDY_AI_BASE", DEFAULT_BUDDY_AI_BASE).rstrip("/")
+        ai_headers = {
+            "Authorization": "Bearer " + ai_token,
+            "X-User-Id": ai_uid,
+        }
+        ai_headers.update(load_headers("WORKBUDDY_AI_EXTRA_HEADERS"))
+        services.append(
+            Service(
+                key="workbuddy_ai",
+                name="WorkBuddy 国际版",
+                url=env("WORKBUDDY_AI_CHECKIN_URL", base + "/v2/billing/meter/daily-checkin"),
+                method=env("WORKBUDDY_AI_CHECKIN_METHOD", "POST"),
+                cookie="",
+                body=env("WORKBUDDY_AI_CHECKIN_BODY", "{}"),
+                referer="",
+                ua=env("WORKBUDDY_AI_UA", DEFAULT_BUDDY_AI_UA),
+                extra_headers=ai_headers,
+            )
+        )
+    elif ai_token or ai_uid:
+        log("[警告] WorkBuddy 国际版要同时填 WORKBUDDY_AI_TOKEN 和 WORKBUDDY_AI_UID，缺一个已跳过")
+
     return services
 
 
@@ -253,12 +289,20 @@ def run_service(svc: Service, dry_run: bool, timeout: int, retry: int):
     log("=== %s ===" % svc.name)
     log("  %s %s" % (svc.method.upper(), svc.url))
 
+    sens = [svc.cookie] + [v for v in (svc.extra_headers or {}).values() if isinstance(v, str)]
     redacted_headers = {}
     for k, v in svc.headers().items():
-        redacted_headers[k] = redact(v, [svc.cookie]) if k.lower() == "cookie" else v
+        if k.lower() in ("cookie", "authorization", "x-user-id"):
+            redacted_headers[k] = redact(v, sens)
+        else:
+            redacted_headers[k] = v
 
     if dry_run:
         log("  Cookie: %s" % redacted_headers.get("Cookie", ""))
+        if redacted_headers.get("Authorization"):
+            log("  Authorization: %s" % redacted_headers["Authorization"])
+        if redacted_headers.get("X-User-Id"):
+            log("  X-User-Id: %s" % redacted_headers["X-User-Id"])
         log("  Body  : %s" % (svc.body or "(空)"))
         log("  dry-run：只打印，没有发出请求")
         return {"service": svc.key, "name": svc.name, "state": "dry_run", "detail": "未发送", "status": 0, "raw": ""}
@@ -277,7 +321,7 @@ def run_service(svc: Service, dry_run: bool, timeout: int, retry: int):
 
     state, detail = judge(status, text)
     log("  结果：%s（%s）" % (LABEL[state], detail))
-    log("  响应：%s" % redact(text.strip()[:600] or "(空响应)", [svc.cookie]))
+    log("  响应：%s" % redact(text.strip()[:600] or "(空响应)", sens))
 
     return {
         "service": svc.key,
@@ -285,7 +329,7 @@ def run_service(svc: Service, dry_run: bool, timeout: int, retry: int):
         "state": state,
         "detail": detail,
         "status": status,
-        "raw": redact(text.strip()[:600], [svc.cookie]),
+        "raw": redact(text.strip()[:600], sens),
     }
 
 
@@ -359,10 +403,13 @@ def main() -> int:
         args.dry_run = True
 
     services = build_services()
-    secrets = [os.getenv(k, "") for k in ("DOUBAO_COOKIE", "WORKBUDDY_COOKIE")]
+    secrets = [
+        os.getenv(k, "")
+        for k in ("DOUBAO_COOKIE", "WORKBUDDY_COOKIE", "WORKBUDDY_AI_TOKEN", "WORKBUDDY_AI_UID")
+    ]
 
     if not services:
-        log("[错误] 一个服务都没配。至少要设置 DOUBAO_COOKIE 或 WORKBUDDY_COOKIE")
+        log("[错误] 一个服务都没配。至少要设置 DOUBAO_COOKIE、WORKBUDDY_COOKIE，或 WORKBUDDY_AI_TOKEN + WORKBUDDY_AI_UID")
         log("       抓 Cookie 的步骤见 README.md / 抓Cookie教程.md")
         return 2
 
