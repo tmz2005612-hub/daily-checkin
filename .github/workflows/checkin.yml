@@ -40,6 +40,12 @@ jobs:
           WORKBUDDY_BASE: ${{ vars.WORKBUDDY_BASE }}
           WORKBUDDY_CHECKIN_BODY: ${{ vars.WORKBUDDY_CHECKIN_BODY }}
           WORKBUDDY_EXTRA_HEADERS: ${{ vars.WORKBUDDY_EXTRA_HEADERS }}
+          WORKBUDDY_AI_TOKEN: ${{ secrets.WORKBUDDY_AI_TOKEN }}
+          WORKBUDDY_AI_UID: ${{ secrets.WORKBUDDY_AI_UID }}
+          WORKBUDDY_AI_BASE: ${{ vars.WORKBUDDY_AI_BASE }}
+          WORKBUDDY_AI_UA: ${{ vars.WORKBUDDY_AI_UA }}
+          WORKBUDDY_AI_CHECKIN_BODY: ${{ vars.WORKBUDDY_AI_CHECKIN_BODY }}
+          WORKBUDDY_AI_EXTRA_HEADERS: ${{ vars.WORKBUDDY_AI_EXTRA_HEADERS }}
           NOTIFY_WEBHOOK: ${{ secrets.NOTIFY_WEBHOOK }}
           SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
           BARK_URL: ${{ secrets.BARK_URL }}
