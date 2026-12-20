@@ -1,43 +1,80 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""豆包 / WorkBuddy 每日签到 · 零依赖脚本
+"""豆包 / WorkBuddy 每日签到 · v2「低特征版」
 
-跑在 GitHub Actions（或任意常开的机器）上，每天替你把签到点掉。
-电脑关不关都无所谓，签到本身只是一次 HTTP 请求。
+v1 → v2 改了什么，以及为什么（全部围绕一件事：别被当成自动化）
 
-设计要点
-- 只用标准库，Actions 里不需要 pip install
-- 幂等：接口回「今天已签到」按成功处理，一天跑几次都没副作用
-- 配置全走环境变量：官方接口改版时改 Secret 即可，不用改代码
-- 失败会区分「掉登录 / 风控 / 接口变了」，一眼看出该重抓 Cookie 还是该改配置
+1. TLS / HTTP2 指纹
+   v1 用 urllib，TLS 握手是 Python 的 OpenSSL，JA3/JA4 与 Chrome 完全不同；
+   UA 却写着 Chrome。UA 与指纹对不上是静态规则一票命中的特征。
+   v2 优先用 curl_cffi（impersonate=chrome）复刻真实 Chromium 的指纹与头顺序，
+   没装则自动退回标准库，不影响可用性。
+
+2. 预热
+   真人是「打开活动页 → 看一会儿 → 点签到」。v1 直接 POST，零页面上下文。
+   v2 签到前先按 Referer GET 一次页面（带同一份 Cookie）。
+
+3. 请求头完整度
+   补齐 sec-ch-ua / sec-ch-ua-platform / sec-fetch-* / Origin / Priority，
+   并且版本号从 UA 里推出来，保证自洽。
+   注意：WorkBuddy 国际版是 App 客户端 UA（WorkBuddyAI/5.12.5），
+   这种 UA 本来就不该带 sec-fetch 系列，v2 会自动跳过。
+
+4. 节奏随机化
+   启动随机等待 START_JITTER_MAX 秒 + 请求间随机抖动。
+
+5. 失败不硬刚
+   风控 / 掉登录直接停，不重试（重试是最明显的机器行为）。
+
+6. 未识别响应不再当成功
+   v1 的 `200 <= status < 300 → 成功` 会把「200 + 请完成验证」记成签到成功。
+   v2 改成记为失败并告警，除非显式设置 LENIENT_2XX=1。
 
 用法
     python checkin.py            正常签到
     python checkin.py --dry-run  只打印将要发出的请求，不发出去
     python checkin.py --check    只检查环境变量配齐了没有
-    python checkin.py --json     以 JSON 输出结果，方便别的程序调用
+    python checkin.py --json     以 JSON 输出结果
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
+import random
+import re
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-VERSION = "1.1.0"
+VERSION = "2.0.0"
 BEIJING = timezone(timedelta(hours=8))
+
+# ---------------------------------------------------------------- 传输层
+# 优先 curl_cffi：它能真正复刻 Chrome 的 JA3/JA4 与 HTTP/2 帧，这是降险最大的一步。
+# Actions 里 `pip install curl_cffi` 失败也不影响脚本运行（自动退回标准库）。
+try:  # pragma: no cover
+    from curl_cffi import requests as _cffi  # type: ignore
+    _HAVE_CFFI = True
+except Exception:  # pragma: no cover
+    _cffi = None
+    _HAVE_CFFI = False
+
+# curl_cffi 的 impersonate 目标；想更贴近你抓 Cookie 的浏览器可改成 chrome124 / edge101 等
+IMPERSONATE = (os.getenv("IMPERSONATE") or "chrome").strip()
 
 # 注意：WorkBuddy 的登录态会和浏览器的 User-Agent 绑定，
 # 换了 UA 就会被判成 invalid_token。抓 Cookie 时用的哪个浏览器，
 # 就把那个浏览器的 UA 填到 WORKBUDDY_UA（可选），不填用下面这个默认值。
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0"
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
 )
 DEFAULT_UA = UA
 
@@ -78,36 +115,13 @@ NO_TASK_KW = ("没有可领", "无此活动", "活动已结束", "not eligible",
 SUCCESS_KW = ("签到成功", "领取成功", "签到完成", "已领取", "success", "ok")
 
 
-@dataclass
-class Service:
-    key: str
-    name: str
-    url: str
-    cookie: str
-    method: str = "POST"
-    body: str = ""
-    referer: str = ""
-    ua: str = ""
-    extra_headers: dict = field(default_factory=dict)
-
-    def headers(self) -> dict:
-        h = {
-            "User-Agent": self.ua or DEFAULT_UA,
-            "Accept": "application/json, text/plain, */*",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-        }
-        if self.cookie:
-            h["Cookie"] = self.cookie
-        if self.referer:
-            h["Referer"] = self.referer
-        if self.body:
-            h["Content-Type"] = "application/json;charset=UTF-8"
-        h.update(self.extra_headers or {})
-        return h
-
-
+# ---------------------------------------------------------------- 小工具
 def log(msg: str = "") -> None:
     print(msg, flush=True)
+
+
+def jitter(a: float = 0.6, b: float = 2.2) -> None:
+    time.sleep(random.uniform(a, b))
 
 
 def redact(text: str, secrets) -> str:
@@ -122,8 +136,147 @@ def now_bj() -> datetime:
     return datetime.now(BEIJING)
 
 
+def decode_jwt_payload(token: str):
+    """不验签，只用来读 exp / 账号标识。失败返回 None。"""
+    try:
+        seg = token.split(".")[1]
+        seg += "=" * (-len(seg) % 4)
+        obj = json.loads(base64.urlsafe_b64decode(seg))
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def token_exp(token: str):
+    """返回 UTC 到期时间；没有 exp 返回 None。"""
+    payload = decode_jwt_payload(token)
+    if not payload:
+        return None
+    exp = payload.get("exp")
+    if isinstance(exp, (int, float)) and exp > 0:
+        return datetime.fromtimestamp(exp, timezone.utc)
+    return None
+
+
+def days_left(token: str):
+    exp = token_exp(token)
+    if not exp:
+        return None
+    return round((exp - datetime.now(timezone.utc)).total_seconds() / 86400, 1)
+
+
+def origin_of(url: str) -> str:
+    try:
+        p = urllib.parse.urlsplit(url)
+        if p.scheme and p.netloc:
+            return "%s://%s" % (p.scheme, p.netloc)
+    except Exception:
+        pass
+    return ""
+
+
+def ua_major(ua: str, token: str) -> str:
+    m = re.search(re.escape(token) + r"/(\d+)", ua)
+    return m.group(1) if m else ""
+
+
+def is_browser_ua(ua: str) -> bool:
+    return "Mozilla/" in ua
+
+
+def browser_headers(ua: str, referer: str) -> dict:
+    """生成与 UA 自洽的浏览器附加头。App 客户端 UA 直接返回空——它们本来不发这些。"""
+    if not is_browser_ua(ua):
+        return {}
+    major = ua_major(ua, "Chrome") or ua_major(ua, "Edg") or ua_major(ua, "Chromium")
+    brand = "Microsoft Edge" if "Edg/" in ua else "Chromium"
+    h = {
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-origin",
+        "Priority": "u=1, i",
+    }
+    if major:
+        h["sec-ch-ua"] = '"%s";v="%s", "Chromium";v="%s", "Not_A Brand";v="24"' % (brand, major, major)
+    h["sec-ch-ua-mobile"] = "?1" if ("Mobile" in ua or "Android" in ua) else "?0"
+    if "Windows" in ua:
+        h["sec-ch-ua-platform"] = '"Windows"'
+    elif "Android" in ua:
+        h["sec-ch-ua-platform"] = '"Android"'
+    elif "Macintosh" in ua:
+        h["sec-ch-ua-platform"] = '"macOS"'
+    org = origin_of(referer)
+    if org:
+        h["Origin"] = org
+    return h
+
+
+def document_headers(ua: str) -> dict:
+    """导航请求（预热用）的头。"""
+    h = {
+        "User-Agent": ua,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Upgrade-Insecure-Requests": "1",
+    }
+    if is_browser_ua(ua):
+        major = ua_major(ua, "Chrome") or ua_major(ua, "Edg")
+        h.update({
+            "sec-fetch-dest": "document",
+            "sec-fetch-mode": "navigate",
+            "sec-fetch-site": "none",
+            "sec-fetch-user": "?1",
+            "sec-ch-ua-mobile": "?0",
+        })
+        if major:
+            h["sec-ch-ua"] = '"Chromium";v="%s", "Not_A Brand";v="24"' % major
+    return h
+
+
+@dataclass
+class Service:
+    key: str
+    name: str
+    url: str
+    cookie: str
+    method: str = "POST"
+    body: str = ""
+    referer: str = ""
+    ua: str = ""
+    extra_headers: dict = field(default_factory=dict)
+
+    def headers(self) -> dict:
+        ua = self.ua or DEFAULT_UA
+        h = {
+            "User-Agent": ua,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        }
+        if self.cookie:
+            h["Cookie"] = self.cookie
+        if self.referer:
+            h["Referer"] = self.referer
+            h.update(browser_headers(ua, self.referer))
+        if self.body:
+            h["Content-Type"] = "application/json;charset=UTF-8"
+        h.update(self.extra_headers or {})
+        return h
+
+
+# ---------------------------------------------------------------- 网络
 def http(method: str, url: str, headers: dict, body: str, timeout: int = 20):
     data = body.encode("utf-8") if body else None
+
+    if _HAVE_CFFI:
+        try:
+            r = _cffi.request(
+                method.upper(), url, headers=headers, data=data,
+                timeout=timeout, impersonate=IMPERSONATE, allow_redirects=True,
+            )
+            return r.status_code, r.text
+        except Exception as exc:
+            return 0, "%s: %s" % (type(exc).__name__, exc)
+
     req = urllib.request.Request(url, data=data, method=method.upper())
     for k, v in headers.items():
         req.add_header(k, v)
@@ -136,12 +289,33 @@ def http(method: str, url: str, headers: dict, body: str, timeout: int = 20):
         return 0, "%s: %s" % (type(exc).__name__, exc)
 
 
+def preheat(svc: "Service", timeout: int) -> None:
+    """签到前先打开一次页面，模拟「先看活动页再签到」。失败不影响主流程。"""
+    if not svc.referer or svc.method.upper() == "GET":
+        return
+    ua = svc.ua or DEFAULT_UA
+    h = document_headers(ua)
+    if svc.cookie:
+        h["Cookie"] = svc.cookie
+    status, _ = http("GET", svc.referer, h, "", timeout)
+    log("  预热 GET %s -> %s" % (svc.referer, status))
+    jitter(0.8, 2.6)
+
+
+# ---------------------------------------------------------------- 判定
 def parse_json(text: str):
     try:
         obj = json.loads(text)
         return obj if isinstance(obj, dict) else None
     except Exception:
         return None
+
+
+def _hit(kw: str, low: str) -> bool:
+    """短关键词（3 字符以内纯字母，如 ok）按整词匹配，避免误命中 token / broken。"""
+    if len(kw) <= 3 and kw.isalpha():
+        return re.search(r"\b%s\b" % re.escape(kw), low) is not None
+    return kw.lower() in low
 
 
 def judge(status: int, text: str):
@@ -151,7 +325,7 @@ def judge(status: int, text: str):
     low = text.lower()
 
     for kw in ALREADY_KW:
-        if kw.lower() in low:
+        if _hit(kw, low):
             return ALREADY, "命中「%s」" % kw
 
     obj = parse_json(text)
@@ -175,29 +349,33 @@ def judge(status: int, text: str):
             return FAIL, "code=%s（%s）" % (code, str(obj.get("msg") or obj.get("message") or "")[:40])
 
     for kw in NO_TASK_KW:
-        if kw.lower() in low:
+        if _hit(kw, low):
             return NO_TASK, "命中「%s」" % kw
 
     if status in (401, 403):
         return AUTH, "HTTP %s" % status
     for kw in AUTH_KW:
-        if kw.lower() in low:
+        if _hit(kw, low):
             return AUTH, "命中「%s」" % kw
 
     for kw in RISK_KW:
-        if kw.lower() in low:
+        if _hit(kw, low):
             return RISK, "命中「%s」" % kw
 
     for kw in SUCCESS_KW:
-        if kw.lower() in low:
+        if _hit(kw, low):
             return OK, "命中「%s」" % kw
 
     if 200 <= status < 300:
-        return OK, "HTTP %s（响应未识别，按成功处理）" % status
+        if os.getenv("LENIENT_2XX", "").strip() in ("1", "true", "yes"):
+            return OK, "HTTP %s（响应未识别，按 LENIENT_2XX 记为成功）" % status
+        # 这是 v2 的重点改动：不认识就当失败，别自欺欺人
+        return FAIL, "HTTP %s 但响应无法识别，需人工确认" % status
 
     return FAIL, "HTTP %s" % status
 
 
+# ---------------------------------------------------------------- 配置
 def env(name: str, default: str = "") -> str:
     """读环境变量。空字符串按「没设置」处理——GitHub 里没配的 vars 会传成空串，
     如果直接 getenv 拿到空串，会把默认地址覆盖成空，最后拼出个相对路径去请求。"""
@@ -205,6 +383,18 @@ def env(name: str, default: str = "") -> str:
     if value is None or not value.strip():
         return default
     return value.strip()
+
+
+def load_headers(env_name: str) -> dict:
+    raw = os.getenv(env_name, "").strip()
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        log("[警告] %s 不是合法 JSON，已忽略" % env_name)
+        return {}
 
 
 def build_services():
@@ -272,22 +462,58 @@ def build_services():
     return services
 
 
-def load_headers(env_name: str) -> dict:
-    raw = os.getenv(env_name, "").strip()
+def apply_service_filter(services):
+    """ENABLED_SERVICES=workbuddy_ai 这类开关：不用删 Secret 就能只跑其中一个。
+
+    可选 key：doubao / workbuddy / workbuddy_ai。留空 = 全跑。
+    """
+    raw = env("ENABLED_SERVICES")
     if not raw:
-        return {}
-    try:
-        obj = json.loads(raw)
-        return obj if isinstance(obj, dict) else {}
-    except Exception:
-        log("[警告] %s 不是合法 JSON，已忽略" % env_name)
-        return {}
+        return services
+    want = {s.strip().lower() for s in raw.split(",") if s.strip()}
+    known = {s.key for s in services}
+    for k in sorted(want - known):
+        log("[警告] ENABLED_SERVICES 里的「%s」没有对应配置，已忽略（已配置：%s）"
+            % (k, ", ".join(sorted(known)) or "无"))
+    kept = [s for s in services if s.key in want]
+    if not kept:
+        log("[错误] ENABLED_SERVICES=%s 与已配置的服务没有交集" % raw)
+    return kept
 
 
+def report_tokens():
+    """打印凭据有效期，Token 快过期时提前告警（国际版 Token 约 1 年）。"""
+    tok = env("WORKBUDDY_AI_TOKEN")
+    if not tok:
+        return
+    payload = decode_jwt_payload(tok)
+    if not payload:
+        log("[提示] WORKBUDDY_AI_TOKEN 不是可解析的 JWT，跳过有效期检查")
+        return
+    exp = token_exp(tok)
+    if not exp:
+        log("[提示] WORKBUDDY_AI_TOKEN 里没有 exp 字段，跳过有效期检查")
+        return
+    left = days_left(tok)
+    when = exp.astimezone(BEIJING).strftime("%Y-%m-%d %H:%M")
+    if left is not None and left <= 0:
+        log("[警告] WORKBUDDY_AI_TOKEN 已于 %s（北京时间）过期，需要重新登录国际版客户端重抓" % when)
+    elif left is not None and left < 7:
+        log("[警告] WORKBUDDY_AI_TOKEN 将于 %s（北京时间）过期，只剩 %s 天" % (when, left))
+    else:
+        log("[OK] WORKBUDDY_AI_TOKEN 有效期至 %s（北京时间），约 %s 天" % (when, left))
+    # Cookie 类凭据没有 exp，只能提示
+    for k in ("DOUBAO_COOKIE", "WORKBUDDY_COOKIE"):
+        if env(k):
+            log("[提示] %s 是 Cookie，没有固定有效期；失效时日志会写「登录已失效」" % k)
+
+
+# ---------------------------------------------------------------- 执行
 def run_service(svc: Service, dry_run: bool, timeout: int, retry: int):
     log("")
     log("=== %s ===" % svc.name)
     log("  %s %s" % (svc.method.upper(), svc.url))
+    log("  传输层：%s（impersonate=%s）" % ("curl_cffi" if _HAVE_CFFI else "urllib 标准库", IMPERSONATE))
 
     sens = [svc.cookie] + [v for v in (svc.extra_headers or {}).values() if isinstance(v, str)]
     redacted_headers = {}
@@ -303,21 +529,25 @@ def run_service(svc: Service, dry_run: bool, timeout: int, retry: int):
             log("  Authorization: %s" % redacted_headers["Authorization"])
         if redacted_headers.get("X-User-Id"):
             log("  X-User-Id: %s" % redacted_headers["X-User-Id"])
+        other = {k: v for k, v in redacted_headers.items()
+                 if k.lower() not in ("cookie", "authorization", "x-user-id")}
+        log("  其他头: %s" % json.dumps(other, ensure_ascii=False))
         log("  Body  : %s" % (svc.body or "(空)"))
         log("  dry-run：只打印，没有发出请求")
         return {"service": svc.key, "name": svc.name, "state": "dry_run", "detail": "未发送", "status": 0, "raw": ""}
 
+    preheat(svc, timeout)
+
     status, text = 0, ""
-    for attempt in range(1, max(1, retry) + 1):
+    for attempt in range(1, max(0, retry) + 1):
+        jitter(0.5, 2.0) if attempt > 1 else None
         status, text = http(svc.method, svc.url, svc.headers(), svc.body, timeout)
         state, detail = judge(status, text)
-        if state in (OK, ALREADY, NO_TASK):
+        # 风控 / 掉登录 / 无活动 都不重试：重试只会让特征更明显
+        if state in (OK, ALREADY, NO_TASK, RISK, AUTH):
             break
-        if attempt < retry:
-            log("  第 %d 次失败（%s），2 秒后重试" % (attempt, detail))
-            import time as _t
-
-            _t.sleep(2)
+        if attempt < max(0, retry):
+            log("  第 %d 次失败（%s），重试一次" % (attempt, detail))
 
     state, detail = judge(status, text)
     log("  结果：%s（%s）" % (LABEL[state], detail))
@@ -362,9 +592,7 @@ def notify(results, secrets):
     bark = os.getenv("BARK_URL", "").strip().rstrip("/")
     if bark:
         try:
-            from urllib.parse import quote
-
-            url = "%s/%s/%s" % (bark, quote(title), quote(content))
+            url = "%s/%s/%s" % (bark, urllib.parse.quote(title), urllib.parse.quote(content))
             http("GET", url, {}, "")
             log("[通知] 已发到 Bark")
         except Exception as exc:
@@ -401,8 +629,11 @@ def main() -> int:
 
     if os.getenv("DRY_RUN", "").strip().lower() in ("1", "true", "yes"):
         args.dry_run = True
+    if args.offline:
+        args.dry_run = True
 
-    services = build_services()
+    services = apply_service_filter(build_services())
+    report_tokens()
     secrets = [
         os.getenv(k, "")
         for k in ("DOUBAO_COOKIE", "WORKBUDDY_COOKIE", "WORKBUDDY_AI_TOKEN", "WORKBUDDY_AI_UID")
@@ -410,7 +641,7 @@ def main() -> int:
 
     if not services:
         log("[错误] 一个服务都没配。至少要设置 DOUBAO_COOKIE、WORKBUDDY_COOKIE，或 WORKBUDDY_AI_TOKEN + WORKBUDDY_AI_UID")
-        log("       抓 Cookie 的步骤见 README.md / 抓Cookie教程.md")
+        log("       抓 Cookie 的步骤见 README.md")
         return 2
 
     if args.check:
@@ -418,10 +649,17 @@ def main() -> int:
             log("[OK] %s 配置齐全：%s" % (svc.name, svc.url))
         return 0
 
+    # 打散固定时间特征：Actions 的 cron 只能定到分钟，这里再随机推迟一段
+    jitter_max = int(os.getenv("START_JITTER_MAX", "0") or 0)
+    if jitter_max > 0 and not args.dry_run:
+        wait = random.randint(0, jitter_max)
+        log("随机等待 %d 秒后开始（打散固定时间特征）" % wait)
+        time.sleep(wait)
+
     log("签到开始 · %s（北京时间）" % now_bj().strftime("%Y-%m-%d %H:%M:%S"))
 
     timeout = int(os.getenv("CHECKIN_TIMEOUT", "20"))
-    retry = int(os.getenv("CHECKIN_RETRY", "2"))
+    retry = int(os.getenv("CHECKIN_RETRY", "0"))
     results = [run_service(svc, args.dry_run, timeout, retry) for svc in services]
 
     if not args.dry_run:
